@@ -96,3 +96,39 @@ def test_apply_output_clears_mapping_only_when_needed(monkeypatch: pytest.Monkey
         ("getoption", "input:tablet:output"),
         ("keyword", "input:tablet:output", ""),
     ]
+
+
+def test_apply_output_falls_back_to_eval_for_lua_configs(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run_hyprctl(*args: str) -> str:
+        calls.append(args)
+        if args == ("monitors", "-j"):
+            return json.dumps([{"name": "DP-3"}])
+        if args == ("getoption", "input:tablet:output"):
+            return "str: [[EMPTY]]\n"
+        if args == ("keyword", "input:tablet:output", "DP-3"):
+            return "keyword can't work with non-legacy parsers. Use eval.\n"
+        if args == ("eval", 'hl.config({ input = { tablet = { output = "DP-3" } } })'):
+            return "ok\n"
+        raise AssertionError(f"unexpected hyprctl call: {args}")
+
+    monkeypatch.setattr(hyprland, "run_hyprctl", fake_run_hyprctl)
+
+    hyprland.apply_output("DP-3")
+
+    assert calls[-1] == ("eval", 'hl.config({ input = { tablet = { output = "DP-3" } } })')
+
+
+def test_apply_output_raises_when_hyprctl_does_not_confirm(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run_hyprctl(*args: str) -> str:
+        if args == ("getoption", "input:tablet:output"):
+            return "str: HDMI-A-1\n"
+        if args[0] == "keyword":
+            return "error: invalid value\n"
+        raise AssertionError(f"unexpected hyprctl call: {args}")
+
+    monkeypatch.setattr(hyprland, "run_hyprctl", fake_run_hyprctl)
+
+    with pytest.raises(hyprland.HyprlandError, match="invalid value"):
+        hyprland.apply_output(None)

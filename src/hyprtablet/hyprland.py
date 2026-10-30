@@ -151,4 +151,11 @@ def apply_output(output: str | None) -> None:
     if get_current_output() == target:
         return
 
-    run_hyprctl("keyword", "input:tablet:output", target)
+    response = run_hyprctl("keyword", "input:tablet:output", target).strip()
+    if "non-legacy parsers" in response:
+        # Lua configs (hyprland.lua) reject `keyword`; hyprctl still exits 0.
+        lua_target = json.dumps(target)
+        response = run_hyprctl("eval", f"hl.config({{ input = {{ tablet = {{ output = {lua_target} }} }} }})").strip()
+
+    if response != "ok":
+        raise HyprlandError(response or "hyprctl did not confirm the tablet mapping.")
