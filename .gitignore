@@ -1,9 +1,4 @@
-__pycache__/
-*.py[cod]
-.venv/
-build/
-dist/
-*.egg-info/
+/target
 pkg/
 src/*.tar.gz
 *.pkg.tar.*

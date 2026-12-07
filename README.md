@@ -22,26 +22,29 @@ hyprctl keyword input:tablet:output <monitor-name>
 - Arch Linux or an Arch-based distribution
 - Hyprland
 - `hyprctl`
-- Python 3
-- GTK4 and libadwaita Python bindings
+- GTK4 and libadwaita
 
 Install runtime dependencies on Arch:
 
 ```sh
-sudo pacman -S python-gobject gtk4 libadwaita
+sudo pacman -S gtk4 libadwaita
 ```
 
-Install packaging dependencies if you want to build the Arch package:
-
-```sh
-sudo pacman -S python-build python-installer python-wheel python-setuptools
-```
+To build from source you also need the Rust toolchain (`cargo`).
 
 ## Run From Source
 
 ```sh
-./bin/hyprtablet
+cargo run --release
 ```
+
+## Test
+
+```sh
+cargo test
+```
+
+Tests use a fake `hyprctl` runner and never touch your live session.
 
 ## Package From A Release Tag
 
@@ -49,7 +52,7 @@ sudo pacman -S python-build python-installer python-wheel python-setuptools
 makepkg -si
 ```
 
-The included `PKGBUILD` expects a GitHub release tag matching `v0.1.0`.
+The included `PKGBUILD` expects a GitHub release tag matching `v0.2.0`. A `hyprtablet-git` PKGBUILD lives in `packaging/aur/hyprtablet-git/`.
 
 ## Current Scope
 

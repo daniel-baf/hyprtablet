@@ -1,14 +1,14 @@
+# Maintainer: daniel-baf
 pkgname=hyprtablet-git
 _pkgname=hyprtablet
-pkgver=0.1.0.r0.gbd9db1a
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Native GTK utility for mapping graphics tablets to monitors on Hyprland (git version)'
-arch=('any')
+arch=('x86_64' 'aarch64')
 url='https://github.com/daniel-baf/hyprtablet'
 license=('MIT')
-depends=('gtk4' 'libadwaita' 'python' 'python-gobject' 'hyprland')
-makedepends=('git' 'python-build' 'python-installer' 'python-wheel' 'python-setuptools')
-checkdepends=('python-pytest')
+depends=('gtk4' 'libadwaita' 'hyprland')
+makedepends=('git' 'cargo')
 provides=("$_pkgname")
 conflicts=("$_pkgname")
 source=("$_pkgname::git+$url.git")
@@ -16,22 +16,23 @@ sha256sums=('SKIP')
 
 pkgver() {
   cd "$_pkgname"
-  git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  printf '%s.r%s.g%s' "$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" \
+    "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
 build() {
   cd "$_pkgname"
-  python -m build --wheel --no-isolation
+  cargo build --release --locked
 }
 
 check() {
   cd "$_pkgname"
-  python -m pytest -q
+  cargo test --release --locked
 }
 
 package() {
   cd "$_pkgname"
-  python -m installer --destdir="$pkgdir" dist/*.whl
+  install -Dm755 target/release/hyprtablet "$pkgdir/usr/bin/hyprtablet"
   install -Dm644 dev.hyprtablet.Hyprtablet.desktop "$pkgdir/usr/share/applications/dev.hyprtablet.Hyprtablet.desktop"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

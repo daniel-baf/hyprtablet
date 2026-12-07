@@ -1,0 +1,26 @@
+[package]
+name = "hyprtablet"
+version = "0.2.0"
+edition = "2021"
+description = "Native GTK utility for mapping graphics tablets to monitors on Hyprland"
+license = "MIT"
+repository = "https://github.com/daniel-baf/hyprtablet"
+keywords = ["hyprland", "wayland", "tablet", "gtk"]
+
+[lib]
+name = "hyprtablet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hyprtablet"
+path = "src/main.rs"
+
+[dependencies]
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+gtk = { package = "gtk4", version = "0.11" }
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
