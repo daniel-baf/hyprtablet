@@ -11,10 +11,12 @@ hyprctl keyword input:tablet:output <monitor-name>
 ## Features
 
 - Detects whether the current session is Hyprland.
-- Lists connected monitors from `hyprctl monitors -j`.
+- Draws the connected monitors (from `hyprctl monitors -j`) as a layout canvas at their real position, size, scale and rotation. Click monitors to select them; a list of check rows below mirrors the selection for keyboard and screen-reader use.
 - Lists detected tablets from `hyprctl devices -j`.
-- Applies tablet mapping to a selected monitor.
-- Supports a full-desktop mapping option by clearing `input:tablet:output`.
+- Applies tablet mapping to one selected monitor with `input:tablet:output`.
+- Maps the tablet across several selected monitors by clearing `input:tablet:output` and setting `input:tablet:region_position` / `input:tablet:region_size` to the bounding box of the selection.
+- Supports a full-desktop mapping option by clearing the output and resetting the region to `0 0`.
+- Marks the monitor(s) the tablet is currently mapped to, including region mappings that match a set of monitors.
 - Uses native GTK4/libadwaita UI.
 
 ## Requirements
@@ -56,4 +58,4 @@ The included `PKGBUILD` expects a GitHub release tag matching `v0.2.0`. A `hyprt
 
 ## Current Scope
 
-Hyprland exposes `input:tablet:output` as a global tablet setting. This means the current MVP maps all tablet tools together. Per-tablet mapping can be added later if Hyprland exposes stable per-device tablet options.
+Hyprland exposes `input:tablet:output` and the region options as global tablet settings. This means all tablet tools are mapped together. A multi-monitor selection maps the tablet to the bounding box of the selected monitors, so gaps between non-adjacent monitors are part of the mapped area. Per-tablet mapping can be added later if Hyprland exposes stable per-device tablet options.

@@ -33,6 +33,7 @@ pub struct Monitor {
     pub x: i64,
     pub y: i64,
     pub scale: f64,
+    pub transform: i64,
     pub focused: bool,
 }
 
@@ -194,6 +195,7 @@ pub fn list_monitors(ctl: &dyn Hyprctl) -> Result<Vec<Monitor>, HyprlandError> {
                 x: as_int(item.get("x"), 0),
                 y: as_int(item.get("y"), 0),
                 scale: as_float(item.get("scale"), 1.0),
+                transform: as_int(item.get("transform"), 0),
                 focused: item.get("focused").is_some_and(truthy),
             })
         })
@@ -241,36 +243,129 @@ pub fn get_current_output(ctl: &dyn Hyprctl) -> Result<String, HyprlandError> {
     Ok(String::new())
 }
 
-/// Maps the tablet to `output`, or to the full desktop when `None`.
-pub fn apply_output(ctl: &dyn Hyprctl, output: Option<&str>) -> Result<(), HyprlandError> {
-    if let Some(output) = output {
-        if !list_monitors(ctl)?.iter().any(|m| m.name == output) {
-            return Err(err(format!("Output is not currently connected: {output}")));
+/// What the tablet is mapped to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mapping {
+    /// The whole desktop (no output, no region).
+    Full,
+    /// A single output, via `input:tablet:output`.
+    Output(String),
+    /// A rectangle in layout coordinates, via `input:tablet:region_position/region_size`.
+    Region(IRect),
+}
+
+/// Integer rectangle in layout coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IRect {
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+}
+
+const OPT_OUTPUT: &str = "input:tablet:output";
+const OPT_REGION_POS: &str = "input:tablet:region_position";
+const OPT_REGION_SIZE: &str = "input:tablet:region_size";
+
+/// Parses `vec2: [x, y]` from `hyprctl getoption`.
+fn get_vec2(ctl: &dyn Hyprctl, option: &str) -> Result<(i64, i64), HyprlandError> {
+    let raw = ctl.run(&["getoption", option])?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("vec2:") {
+            let nums: Vec<i64> = rest
+                .trim()
+                .trim_matches(|c| c == '[' || c == ']')
+                .split(',')
+                .filter_map(|n| n.trim().parse::<f64>().ok())
+                .map(|f| f as i64)
+                .collect();
+            if let [x, y] = nums[..] {
+                return Ok((x, y));
+            }
         }
     }
+    Ok((0, 0))
+}
 
-    let target = output.unwrap_or("");
-    if get_current_output(ctl)? == target {
-        return Ok(());
+/// Reads the current tablet mapping. The region is only read when no output is set.
+pub fn get_current_mapping(ctl: &dyn Hyprctl) -> Result<Mapping, HyprlandError> {
+    let output = get_current_output(ctl)?;
+    if !output.is_empty() {
+        return Ok(Mapping::Output(output));
     }
+    let (x, y) = get_vec2(ctl, OPT_REGION_POS)?;
+    let (w, h) = get_vec2(ctl, OPT_REGION_SIZE)?;
+    Ok(if w > 0 && h > 0 {
+        Mapping::Region(IRect { x, y, w, h })
+    } else {
+        Mapping::Full
+    })
+}
 
-    let mut response = ctl
-        .run(&["keyword", "input:tablet:output", target])?
-        .trim()
-        .to_string();
+/// Sets one option with `keyword`, falling back to `eval` on Lua configs.
+fn set_option(ctl: &dyn Hyprctl, option: &str, value: &str) -> Result<(), HyprlandError> {
+    let mut response = ctl.run(&["keyword", option, value])?.trim().to_string();
     if response.contains("non-legacy parsers") {
         // Lua configs (hyprland.lua) reject `keyword`; hyprctl still exits 0.
-        let lua_target = serde_json::to_string(target).expect("string serializes");
-        let expr = format!("hl.config({{ input = {{ tablet = {{ output = {lua_target} }} }} }})");
+        let expr = lua_config_expr(option, value);
         response = ctl.run(&["eval", &expr])?.trim().to_string();
     }
-
     if response != "ok" {
         return Err(err(if response.is_empty() {
             "hyprctl did not confirm the tablet mapping."
         } else {
             &response
         }));
+    }
+    Ok(())
+}
+
+/// `input:tablet:output` + `"DP-3"` -> `hl.config({ input = { tablet = { output = "DP-3" } } })`.
+fn lua_config_expr(option: &str, value: &str) -> String {
+    let key = option.rsplit(':').next().unwrap_or(option);
+    let lua_value = serde_json::to_string(value).expect("string serializes");
+    format!("hl.config({{ input = {{ tablet = {{ {key} = {lua_value} }} }} }})")
+}
+
+/// Maps the tablet to `output`, or to the full desktop when `None`.
+pub fn apply_output(ctl: &dyn Hyprctl, output: Option<&str>) -> Result<(), HyprlandError> {
+    apply_mapping(
+        ctl,
+        &output.map_or(Mapping::Full, |o| Mapping::Output(o.to_string())),
+    )
+}
+
+/// Applies `target`, issuing only the commands needed to reach it.
+pub fn apply_mapping(ctl: &dyn Hyprctl, target: &Mapping) -> Result<(), HyprlandError> {
+    if let Mapping::Output(output) = target {
+        if !list_monitors(ctl)?.iter().any(|m| &m.name == output) {
+            return Err(err(format!("Output is not currently connected: {output}")));
+        }
+    }
+
+    let current = get_current_mapping(ctl)?;
+    if &current == target {
+        return Ok(());
+    }
+
+    match target {
+        Mapping::Output(name) => set_option(ctl, OPT_OUTPUT, name)?,
+        Mapping::Full => {
+            if matches!(current, Mapping::Output(_)) {
+                set_option(ctl, OPT_OUTPUT, "")?;
+            }
+            if matches!(current, Mapping::Region(_)) {
+                set_option(ctl, OPT_REGION_POS, "0 0")?;
+                set_option(ctl, OPT_REGION_SIZE, "0 0")?;
+            }
+        }
+        Mapping::Region(r) => {
+            if matches!(current, Mapping::Output(_)) {
+                set_option(ctl, OPT_OUTPUT, "")?;
+            }
+            set_option(ctl, OPT_REGION_POS, &format!("{} {}", r.x, r.y))?;
+            set_option(ctl, OPT_REGION_SIZE, &format!("{} {}", r.w, r.h))?;
+        }
     }
     Ok(())
 }
@@ -442,6 +537,14 @@ mod tests {
             (vec!["monitors", "-j"], r#"[{"name":"DP-3"}]"#),
             (vec!["getoption", "input:tablet:output"], "str: [[EMPTY]]\n"),
             (
+                vec!["getoption", "input:tablet:region_position"],
+                "vec2: [0, 0]\n",
+            ),
+            (
+                vec!["getoption", "input:tablet:region_size"],
+                "vec2: [0, 0]\n",
+            ),
+            (
                 vec!["keyword", "input:tablet:output", "DP-3"],
                 "keyword can't work with non-legacy parsers. Use eval.\n",
             ),
@@ -484,5 +587,167 @@ mod tests {
         ]);
         let e = apply_output(&ctl, None).unwrap_err();
         assert_eq!(e.0, "hyprctl did not confirm the tablet mapping.");
+    }
+
+    fn region_fake(output: &str, pos: &str, size: &str) -> Vec<(Vec<&'static str>, String)> {
+        vec![
+            (vec!["getoption", "input:tablet:output"], output.to_string()),
+            (
+                vec!["getoption", "input:tablet:region_position"],
+                pos.to_string(),
+            ),
+            (
+                vec!["getoption", "input:tablet:region_size"],
+                size.to_string(),
+            ),
+        ]
+    }
+
+    fn fake_with(
+        extra: Vec<(Vec<&'static str>, &str)>,
+        base: Vec<(Vec<&'static str>, String)>,
+    ) -> Fake {
+        let mut f = Fake::new(extra);
+        f.answers.extend(base.into_iter().map(|(a, r)| (a, Ok(r))));
+        f
+    }
+
+    #[test]
+    fn current_mapping_reads_region_only_without_output() {
+        let ctl = fake_with(
+            vec![],
+            region_fake(
+                "str: [[EMPTY]]\n",
+                "vec2: [10, -20]\n",
+                "vec2: [3840, 1080]\n",
+            ),
+        );
+        assert_eq!(
+            get_current_mapping(&ctl).unwrap(),
+            Mapping::Region(IRect {
+                x: 10,
+                y: -20,
+                w: 3840,
+                h: 1080
+            })
+        );
+        let ctl = fake_with(
+            vec![],
+            region_fake("str: [[EMPTY]]\n", "vec2: [0, 0]\n", "vec2: [0, 0]\n"),
+        );
+        assert_eq!(get_current_mapping(&ctl).unwrap(), Mapping::Full);
+        let ctl = fake_with(
+            vec![],
+            region_fake("str: DP-1\n", "vec2: [5, 5]\n", "vec2: [9, 9]\n"),
+        );
+        assert_eq!(
+            get_current_mapping(&ctl).unwrap(),
+            Mapping::Output("DP-1".into())
+        );
+        assert_eq!(ctl.calls().len(), 1);
+    }
+
+    #[test]
+    fn apply_region_clears_output_then_sets_region() {
+        let ctl = fake_with(
+            vec![
+                (vec!["keyword", "input:tablet:output", ""], "ok"),
+                (vec!["keyword", "input:tablet:region_position", "0 0"], "ok"),
+                (
+                    vec!["keyword", "input:tablet:region_size", "3840 1080"],
+                    "ok",
+                ),
+            ],
+            region_fake("str: DP-1\n", "", ""),
+        );
+        apply_mapping(
+            &ctl,
+            &Mapping::Region(IRect {
+                x: 0,
+                y: 0,
+                w: 3840,
+                h: 1080,
+            }),
+        )
+        .unwrap();
+        let calls = ctl.calls();
+        assert_eq!(calls[1], v(&["keyword", "input:tablet:output", ""]));
+        assert_eq!(
+            calls[2],
+            v(&["keyword", "input:tablet:region_position", "0 0"])
+        );
+        assert_eq!(
+            calls[3],
+            v(&["keyword", "input:tablet:region_size", "3840 1080"])
+        );
+    }
+
+    #[test]
+    fn apply_region_skips_when_unchanged() {
+        let ctl = fake_with(
+            vec![],
+            region_fake("str: [[EMPTY]]\n", "vec2: [0, 0]\n", "vec2: [3840, 1080]\n"),
+        );
+        apply_mapping(
+            &ctl,
+            &Mapping::Region(IRect {
+                x: 0,
+                y: 0,
+                w: 3840,
+                h: 1080,
+            }),
+        )
+        .unwrap();
+        assert_eq!(ctl.calls().len(), 3);
+    }
+
+    #[test]
+    fn apply_full_resets_region_to_zero() {
+        let ctl = fake_with(
+            vec![
+                (vec!["keyword", "input:tablet:region_position", "0 0"], "ok"),
+                (vec!["keyword", "input:tablet:region_size", "0 0"], "ok"),
+            ],
+            region_fake("str: [[EMPTY]]\n", "vec2: [0, 0]\n", "vec2: [3840, 1080]\n"),
+        );
+        apply_mapping(&ctl, &Mapping::Full).unwrap();
+        assert_eq!(ctl.calls().len(), 5);
+    }
+
+    #[test]
+    fn apply_region_uses_eval_fallback_for_lua() {
+        let lua = "keyword can't work with non-legacy parsers. Use eval.";
+        let ctl = fake_with(
+            vec![
+                (vec!["keyword", "input:tablet:region_position", "1 2"], lua),
+                (
+                    vec![
+                        "eval",
+                        r#"hl.config({ input = { tablet = { region_position = "1 2" } } })"#,
+                    ],
+                    "ok",
+                ),
+                (vec!["keyword", "input:tablet:region_size", "3 4"], lua),
+                (
+                    vec![
+                        "eval",
+                        r#"hl.config({ input = { tablet = { region_size = "3 4" } } })"#,
+                    ],
+                    "ok",
+                ),
+            ],
+            region_fake("str: [[EMPTY]]\n", "vec2: [0, 0]\n", "vec2: [0, 0]\n"),
+        );
+        apply_mapping(
+            &ctl,
+            &Mapping::Region(IRect {
+                x: 1,
+                y: 2,
+                w: 3,
+                h: 4,
+            }),
+        )
+        .unwrap();
+        assert_eq!(ctl.calls().len(), 7);
     }
 }
