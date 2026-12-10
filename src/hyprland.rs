@@ -305,8 +305,9 @@ pub fn get_current_mapping(ctl: &dyn Hyprctl) -> Result<Mapping, HyprlandError> 
 /// Sets one option with `keyword`, falling back to `eval` on Lua configs.
 fn set_option(ctl: &dyn Hyprctl, option: &str, value: &str) -> Result<(), HyprlandError> {
     let mut response = ctl.run(&["keyword", option, value])?.trim().to_string();
-    if response.contains("non-legacy parsers") {
+    if response.contains("non-legacy parsers") || response == "unknown request" {
         // Lua configs (hyprland.lua) reject `keyword`; hyprctl still exits 0.
+        // Older releases explain "non-legacy parsers"; 0.57+ says "unknown request".
         let expr = lua_config_expr(option, value);
         response = ctl.run(&["eval", &expr])?.trim().to_string();
     }
@@ -562,6 +563,42 @@ mod tests {
             &v(&[
                 "eval",
                 r#"hl.config({ input = { tablet = { output = "DP-3" } } })"#
+            ])
+        );
+    }
+
+    #[test]
+    fn apply_output_falls_back_to_eval_when_keyword_is_unknown() {
+        // Hyprland 0.57+ with hyprland.lua answers `keyword` with "unknown request".
+        let ctl = Fake::new(vec![
+            (vec!["monitors", "-j"], r#"[{"name":"HDMI-A-1"}]"#),
+            (vec!["getoption", "input:tablet:output"], "str: [[EMPTY]]\n"),
+            (
+                vec!["getoption", "input:tablet:region_position"],
+                "vec2: [0, 0]\n",
+            ),
+            (
+                vec!["getoption", "input:tablet:region_size"],
+                "vec2: [0, 0]\n",
+            ),
+            (
+                vec!["keyword", "input:tablet:output", "HDMI-A-1"],
+                "unknown request\n",
+            ),
+            (
+                vec![
+                    "eval",
+                    r#"hl.config({ input = { tablet = { output = "HDMI-A-1" } } })"#,
+                ],
+                "ok\n",
+            ),
+        ]);
+        apply_output(&ctl, Some("HDMI-A-1")).unwrap();
+        assert_eq!(
+            ctl.calls().last().unwrap(),
+            &v(&[
+                "eval",
+                r#"hl.config({ input = { tablet = { output = "HDMI-A-1" } } })"#
             ])
         );
     }
