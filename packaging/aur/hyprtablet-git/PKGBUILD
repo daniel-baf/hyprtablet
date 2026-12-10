@@ -8,6 +8,7 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/daniel-baf/hyprtablet'
 license=('MIT')
 depends=('gtk4' 'libadwaita' 'hyprland')
+optdepends=('opentabletdriver: ExpressKey shortcuts')
 makedepends=('git' 'cargo')
 provides=("$_pkgname")
 conflicts=("$_pkgname")
