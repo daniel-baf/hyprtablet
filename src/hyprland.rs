@@ -1,11 +1,9 @@
 //! Talks to Hyprland through `hyprctl`. All calls go through the [`Hyprctl`] trait so tests use fakes.
 
+use crate::process::{run_with_timeout, RunError};
 use serde_json::Value;
 use std::fmt;
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const HYPRCTL_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -69,60 +67,19 @@ pub struct SystemHyprctl;
 
 impl Hyprctl for SystemHyprctl {
     fn run(&self, args: &[&str]) -> Result<String, HyprlandError> {
-        let mut child = Command::new("hyprctl")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    err("hyprctl was not found in PATH.")
-                } else {
-                    err(e.to_string())
-                }
-            })?;
-        let read = |mut pipe: Box<dyn Read + Send>| {
-            thread::spawn(move || {
-                let mut buf = String::new();
-                let _ = pipe.read_to_string(&mut buf);
-                buf
-            })
-        };
-        let out = read(Box::new(child.stdout.take().expect("piped stdout")));
-        let errp = read(Box::new(child.stderr.take().expect("piped stderr")));
-
-        let start = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
-                Ok(None) if start.elapsed() >= HYPRCTL_TIMEOUT => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(err(format!(
-                        "hyprctl {} timed out after {} seconds.",
-                        args.join(" "),
-                        HYPRCTL_TIMEOUT.as_secs_f64()
-                    )));
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(5)),
-                Err(e) => return Err(err(e.to_string())),
-            }
-        };
-        let stdout = out.join().unwrap_or_default();
-        let stderr = errp.join().unwrap_or_default();
-        if !status.success() {
-            let (e, o) = (stderr.trim(), stdout.trim());
-            let msg = if !e.is_empty() {
-                e
-            } else if !o.is_empty() {
-                o
-            } else {
-                "hyprctl command failed."
-            };
-            return Err(err(msg));
+        let out = run_with_timeout("hyprctl", args, HYPRCTL_TIMEOUT).map_err(|e| match e {
+            RunError::NotFound => err("hyprctl was not found in PATH."),
+            RunError::TimedOut => err(format!(
+                "hyprctl {} timed out after {} seconds.",
+                args.join(" "),
+                HYPRCTL_TIMEOUT.as_secs_f64()
+            )),
+            RunError::Io(e) => err(e),
+        })?;
+        if !out.success {
+            return Err(err(out.failure_message("hyprctl command failed.")));
         }
-        Ok(stdout)
+        Ok(out.stdout)
     }
 }
 

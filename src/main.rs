@@ -10,6 +10,11 @@ use hyprtablet::layout::{
     bounding_box, effective_rect, fit_to_canvas, hit_test, mapping_for_selection,
     selection_for_mapping, Fit, Rect,
 };
+use hyprtablet::opentabletdriver::{apply_shortcuts, select_driver_tablet, SystemOtd};
+use hyprtablet::settings::{
+    load_settings, save_settings, settings_path, AppSettings, CLEAR_SHORTCUTS, DESKTOP_SHORTCUTS,
+    DRAWING_SHORTCUTS,
+};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -37,6 +42,11 @@ struct Window {
     monitor_rows: RefCell<Vec<(adw::ActionRow, gtk::CheckButton)>>,
     /// Set while widgets are updated from state, so handlers do not echo back.
     updating: Cell<bool>,
+    driver_row: adw::ActionRow,
+    expresskey_rows: Vec<adw::EntryRow>,
+    expresskeys_button: gtk::Button,
+    /// The tablet OpenTabletDriver drives, when it is ready.
+    driver_tablet: RefCell<Option<String>>,
 }
 
 fn main() -> glib::ExitCode {
@@ -167,6 +177,57 @@ impl Window {
         buttons.append(&apply_button);
         main_box.append(&buttons);
 
+        let expresskey_group = adw::PreferencesGroup::builder()
+            .title("ExpressKeys")
+            .description("Four buttons. Your shortcuts. Empty fields disable a button.")
+            .build();
+        main_box.append(&expresskey_group);
+
+        let driver_row = adw::ActionRow::builder()
+            .title("OpenTabletDriver")
+            .subtitle_lines(3)
+            .build();
+        expresskey_group.add(&driver_row);
+
+        let preset_row = adw::ActionRow::builder()
+            .title("Load a preset")
+            .subtitle("A starting point; every field stays editable.")
+            .build();
+        let preset_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        preset_box.set_valign(gtk::Align::Center);
+        preset_row.add_suffix(&preset_box);
+        expresskey_group.add(&preset_row);
+
+        let saved = load_settings(&settings_path());
+        let expresskey_rows: Vec<adw::EntryRow> = saved
+            .expresskeys
+            .iter()
+            .enumerate()
+            .map(|(i, shortcut)| {
+                let row = adw::EntryRow::builder()
+                    .title(format!("ExpressKey {:02}", i + 1))
+                    .text(shortcut)
+                    .tooltip_text("Examples: Control+Z, Control+Shift+Z, B, Super+1")
+                    .build();
+                row.set_max_length(128);
+                expresskey_group.add(&row);
+                row
+            })
+            .collect();
+
+        let shortcut_help = gtk::Label::new(Some(
+            "Use + between keys. Empty disables the button. Examples: Control+Z · Control+Shift+Z · Super+1",
+        ));
+        shortcut_help.add_css_class("dim-label");
+        shortcut_help.set_wrap(true);
+        shortcut_help.set_halign(gtk::Align::Start);
+        main_box.append(&shortcut_help);
+
+        let expresskeys_button = gtk::Button::with_label("Save & Apply ExpressKeys");
+        expresskeys_button.add_css_class("suggested-action");
+        expresskeys_button.set_halign(gtk::Align::End);
+        main_box.append(&expresskeys_button);
+
         window.set_content(Some(&toolbar));
 
         let this = Rc::new(Window {
@@ -185,7 +246,30 @@ impl Window {
             tablet_rows: RefCell::new(Vec::new()),
             monitor_rows: RefCell::new(Vec::new()),
             updating: Cell::new(false),
+            driver_row,
+            expresskey_rows,
+            expresskeys_button: expresskeys_button.clone(),
+            driver_tablet: RefCell::new(None),
         });
+
+        for (label, shortcuts) in [
+            ("Drawing", DRAWING_SHORTCUTS),
+            ("Desktop", DESKTOP_SHORTCUTS),
+            ("Clear", CLEAR_SHORTCUTS),
+        ] {
+            let button = gtk::Button::with_label(label);
+            button.connect_clicked(glib::clone!(
+                #[strong]
+                this,
+                move |_| this.set_expresskeys(&shortcuts)
+            ));
+            preset_box.append(&button);
+        }
+        expresskeys_button.connect_clicked(glib::clone!(
+            #[strong]
+            this,
+            move |_| this.on_apply_expresskeys_clicked()
+        ));
 
         canvas.set_draw_func(glib::clone!(
             #[strong]
@@ -426,6 +510,7 @@ impl Window {
     fn refresh(self: &Rc<Self>) {
         self.apply_button.set_sensitive(false);
         self.full_button.set_sensitive(false);
+        self.refresh_driver();
 
         if !is_hyprland_session() {
             self.status.set_text(
@@ -507,6 +592,64 @@ impl Window {
         }
         self.toast(&format!("Mapped tablet to {}", Self::describe(&target)));
         self.refresh();
+    }
+
+    fn refresh_driver(&self) {
+        *self.driver_tablet.borrow_mut() = None;
+        self.expresskeys_button.set_sensitive(false);
+        match select_driver_tablet(&SystemOtd) {
+            Ok(tablet) => {
+                self.driver_row.set_title("OpenTabletDriver ready");
+                self.driver_row
+                    .set_subtitle(&glib::markup_escape_text(&format!(
+                        "{tablet} · Only the first four auxiliary bindings will be changed."
+                    )));
+                *self.driver_tablet.borrow_mut() = Some(tablet);
+                self.expresskeys_button.set_sensitive(true);
+            }
+            Err(e) => {
+                self.driver_row.set_title("OpenTabletDriver unavailable");
+                self.driver_row
+                    .set_subtitle(&glib::markup_escape_text(&e.to_string()));
+            }
+        }
+    }
+
+    fn set_expresskeys<S: AsRef<str>>(&self, shortcuts: &[S]) {
+        for (row, shortcut) in self.expresskey_rows.iter().zip(shortcuts) {
+            row.set_text(shortcut.as_ref());
+        }
+    }
+
+    fn on_apply_expresskeys_clicked(&self) {
+        let Some(tablet) = self.driver_tablet.borrow().clone() else {
+            self.show_message("OpenTabletDriver is not ready.");
+            return;
+        };
+        let typed: Vec<String> = self
+            .expresskey_rows
+            .iter()
+            .map(|row| row.text().to_string())
+            .collect();
+        let applied = apply_shortcuts(&SystemOtd, &tablet, &typed).and_then(|_| {
+            let settings = AppSettings {
+                expresskeys: hyprtablet::opentabletdriver::normalize_shortcuts(&typed)?,
+            };
+            save_settings(&settings, &settings_path())?;
+            Ok(settings)
+        });
+        match applied {
+            Ok(settings) => {
+                self.set_expresskeys(&settings.expresskeys);
+                self.toast("ExpressKeys saved and applied");
+            }
+            Err(e) => self.show_message(&e.to_string()),
+        }
+    }
+
+    fn show_message(&self, message: &str) {
+        self.status.set_text(message);
+        self.toast(message);
     }
 
     fn add_tablet_row(&self, title: &str, subtitle: &str) {
