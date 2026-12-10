@@ -295,11 +295,43 @@ pub fn get_current_mapping(ctl: &dyn Hyprctl) -> Result<Mapping, HyprlandError> 
     }
     let (x, y) = get_vec2(ctl, OPT_REGION_POS)?;
     let (w, h) = get_vec2(ctl, OPT_REGION_SIZE)?;
-    Ok(if w > 0 && h > 0 {
-        Mapping::Region(IRect { x, y, w, h })
-    } else {
-        Mapping::Full
+    if w <= 0 || h <= 0 {
+        return Ok(Mapping::Full);
+    }
+    let region = IRect { x, y, w, h };
+    // A region covering every monitor maps the same area as no region at all. Lua configs
+    // can only write Full Desktop that way, so it reads back as Full.
+    if desktop_region(&list_monitors(ctl)?) == Some(region) {
+        return Ok(Mapping::Full);
+    }
+    Ok(Mapping::Region(region))
+}
+
+/// Bounding box of every monitor in layout coordinates, or `None` without monitors.
+fn desktop_region(monitors: &[Monitor]) -> Option<IRect> {
+    let rects: Vec<_> = monitors.iter().map(crate::layout::effective_rect).collect();
+    crate::layout::bounding_box(&rects).map(|b| IRect {
+        x: b.x as i64,
+        y: b.y as i64,
+        w: b.w as i64,
+        h: b.h as i64,
     })
+}
+
+/// Turns the region off. Lua configs refuse `0 0` (the "off" value) as out of range, so
+/// there the region is set to cover every monitor, which maps the same area.
+fn reset_region(ctl: &dyn Hyprctl) -> Result<(), HyprlandError> {
+    set_option(ctl, OPT_REGION_POS, "0 0")?;
+    match set_option(ctl, OPT_REGION_SIZE, "0 0") {
+        Err(e) if e.0.contains("out of range") => {
+            let Some(r) = desktop_region(&list_monitors(ctl)?) else {
+                return Err(e);
+            };
+            set_option(ctl, OPT_REGION_POS, &format!("{} {}", r.x, r.y))?;
+            set_option(ctl, OPT_REGION_SIZE, &format!("{} {}", r.w, r.h))
+        }
+        other => other,
+    }
 }
 
 /// Sets one option with `keyword`, falling back to `eval` on Lua configs.
@@ -356,8 +388,7 @@ pub fn apply_mapping(ctl: &dyn Hyprctl, target: &Mapping) -> Result<(), Hyprland
                 set_option(ctl, OPT_OUTPUT, "")?;
             }
             if matches!(current, Mapping::Region(_)) {
-                set_option(ctl, OPT_REGION_POS, "0 0")?;
-                set_option(ctl, OPT_REGION_SIZE, "0 0")?;
+                reset_region(ctl)?;
             }
         }
         Mapping::Region(r) => {
@@ -628,6 +659,7 @@ mod tests {
 
     fn region_fake(output: &str, pos: &str, size: &str) -> Vec<(Vec<&'static str>, String)> {
         vec![
+            (vec!["monitors", "-j"], TWO_MONITORS.to_string()),
             (vec!["getoption", "input:tablet:output"], output.to_string()),
             (
                 vec!["getoption", "input:tablet:region_position"],
@@ -735,7 +767,7 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(ctl.calls().len(), 3);
+        assert_eq!(ctl.calls().len(), 4);
     }
 
     #[test]
@@ -748,7 +780,80 @@ mod tests {
             region_fake("str: [[EMPTY]]\n", "vec2: [0, 0]\n", "vec2: [3840, 1080]\n"),
         );
         apply_mapping(&ctl, &Mapping::Full).unwrap();
-        assert_eq!(ctl.calls().len(), 5);
+        assert_eq!(ctl.calls().len(), 6);
+    }
+
+    const TWO_MONITORS: &str = r#"[
+        {"name":"HDMI-A-1","width":1920,"height":1080,"x":3000,"y":255,"scale":1},
+        {"name":"DP-3","width":1920,"height":1080,"x":4920,"y":0,"scale":1}]"#;
+
+    #[test]
+    fn current_mapping_reads_desktop_wide_region_as_full() {
+        let ctl = fake_with(
+            vec![(vec!["monitors", "-j"], TWO_MONITORS)],
+            region_fake(
+                "str: [[EMPTY]]\n",
+                "vec2: [3000, 0]\n",
+                "vec2: [3840, 1335]\n",
+            ),
+        );
+        assert_eq!(get_current_mapping(&ctl).unwrap(), Mapping::Full);
+    }
+
+    #[test]
+    fn apply_full_on_lua_maps_region_to_whole_desktop() {
+        // Lua configs refuse region_size "0 0", the value that turns the region off.
+        let unknown = "unknown request";
+        let ctl = fake_with(
+            vec![
+                (vec!["monitors", "-j"], TWO_MONITORS),
+                (vec!["keyword", "input:tablet:region_position", "0 0"], unknown),
+                (
+                    vec![
+                        "eval",
+                        r#"hl.config({ input = { tablet = { region_position = "0 0" } } })"#,
+                    ],
+                    "ok",
+                ),
+                (vec!["keyword", "input:tablet:region_size", "0 0"], unknown),
+                (
+                    vec![
+                        "eval",
+                        r#"hl.config({ input = { tablet = { region_size = "0 0" } } })"#,
+                    ],
+                    "error: error setting 'input.tablet.region_size': value out of range [1, 1] - [1e+05, 1e+05]",
+                ),
+                (vec!["keyword", "input:tablet:region_position", "3000 0"], unknown),
+                (
+                    vec![
+                        "eval",
+                        r#"hl.config({ input = { tablet = { region_position = "3000 0" } } })"#,
+                    ],
+                    "ok",
+                ),
+                (vec!["keyword", "input:tablet:region_size", "3840 1335"], unknown),
+                (
+                    vec![
+                        "eval",
+                        r#"hl.config({ input = { tablet = { region_size = "3840 1335" } } })"#,
+                    ],
+                    "ok",
+                ),
+            ],
+            region_fake(
+                "str: [[EMPTY]]\n",
+                "vec2: [3000, 255]\n",
+                "vec2: [1920, 1080]\n",
+            ),
+        );
+        apply_mapping(&ctl, &Mapping::Full).unwrap();
+        assert_eq!(
+            ctl.calls().last().unwrap(),
+            &v(&[
+                "eval",
+                r#"hl.config({ input = { tablet = { region_size = "3840 1335" } } })"#
+            ])
+        );
     }
 
     #[test]
